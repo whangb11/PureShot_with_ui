@@ -9,14 +9,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -93,6 +92,15 @@ fun SettingsRoute(
         { packageName -> viewModel.loadIcon(packageName) }
     }
 
+    // Owned by the route so list screens keep their position across navigation. The effect only
+    // runs when the query or visibility actually changes, not when a screen is re-entered.
+    val appsListState = rememberLazyListState()
+    val featureAppsListState = rememberLazyListState()
+    LaunchedEffect(appList.query, appList.visibility) {
+        appsListState.scrollToItem(0)
+        featureAppsListState.scrollToItem(0)
+    }
+
     LaunchedEffect(viewModel, saveFailedMessage, resetDoneMessage, clearedMessage) {
         viewModel.events.collect { event ->
             val message = when (event) {
@@ -121,6 +129,7 @@ fun SettingsRoute(
             snackbarHostState = snackbarHostState,
             actions = actions,
             loadIcon = loadIcon,
+            listState = appsListState,
         )
 
         is SettingsDestination.FeatureApps -> FeatureAppsScreen(
@@ -130,6 +139,7 @@ fun SettingsRoute(
             snackbarHostState = snackbarHostState,
             actions = actions,
             loadIcon = loadIcon,
+            listState = featureAppsListState,
         )
 
         is SettingsDestination.AppDetail -> AppDetailScreen(
@@ -154,6 +164,7 @@ fun SettingsScreen(
     loadIcon: suspend (String) -> ImageBitmap?,
     hotReload: HotReloadUiState = HotReloadUiState(),
     modifier: Modifier = Modifier,
+    listState: LazyListState = rememberLazyListState(),
 ) {
     var showResetDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -205,6 +216,7 @@ fun SettingsScreen(
                     actions = actions,
                     loadIcon = loadIcon,
                     modifier = Modifier.weight(1f),
+                    listState = listState,
                 )
             }
         }
@@ -250,8 +262,6 @@ private fun FeaturesTab(
             bottom = 24.dp,
         ),
     ) {
-        item { IntroCard() }
-
         item { SectionHeader(text = stringResource(R.string.settings_section_general)) }
         item {
             SettingsCard {
@@ -338,6 +348,7 @@ private fun AppsTab(
     actions: SettingsActions,
     loadIcon: suspend (String) -> ImageBitmap?,
     modifier: Modifier = Modifier,
+    listState: LazyListState = rememberLazyListState(),
 ) {
     Column(modifier = modifier.fillMaxSize()) {
         if (!state.moduleEnabled) {
@@ -349,35 +360,13 @@ private fun AppsTab(
             appList = appList,
             actions = actions,
             modifier = Modifier.weight(1f),
+            listState = listState,
         ) { app ->
             AppMasterCard(
                 app = app,
                 policy = state.perApp[app.packageName] ?: AppPolicy.DEFAULT,
                 actions = actions,
                 loadIcon = loadIcon,
-            )
-        }
-    }
-}
-
-@Composable
-private fun IntroCard() {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        ),
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = stringResource(R.string.settings_subtitle),
-                style = MaterialTheme.typography.titleMedium,
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = stringResource(R.string.settings_effect_note),
-                style = MaterialTheme.typography.bodyMedium,
             )
         }
     }
@@ -495,12 +484,53 @@ private val previewApps = listOf(
         hasLauncher = true,
         enabled = true,
     ),
+    AppEntry(
+        packageName = "com.example.longname",
+        label = "Very long application name that has to ellipsize",
+        isSystem = true,
+        isUpdatedSystem = false,
+        hasLauncher = true,
+        enabled = true,
+    ),
+    AppEntry(
+        packageName = "com.namenotprovided.somename",
+        label = AppDisplayName.resolve("com.namenotprovided.somename", null),
+        isSystem = false,
+        isUpdatedSystem = false,
+        hasLauncher = true,
+        enabled = true,
+        hasIcon = false,
+    ),
+    AppEntry(
+        packageName = "com.android.legacy",
+        label = "Legacy System",
+        isSystem = true,
+        isUpdatedSystem = false,
+        hasLauncher = true,
+        enabled = false,
+        hasIcon = false,
+    ),
 )
 
 private fun previewAppList() = AppListUiState(
     apps = previewApps,
     filtered = previewApps,
     visibility = AppListVisibility.LAUNCHER,
+)
+
+private fun previewPolicies(): Map<String, AppPolicy> = mapOf(
+    "com.example.music" to AppPolicy(
+        Override.OFF,
+        mapOf(Feature.STATUS_BAR to false, Feature.TOAST to true),
+    ),
+    "com.android.settings" to AppPolicy(
+        Override.INHERIT,
+        Feature.configurable().associateWith { false },
+    ),
+    "com.example.longname" to AppPolicy(
+        Override.ON,
+        mapOf(Feature.OVERLAY to true),
+    ),
 )
 
 @Preview(name = "Light", showBackground = true)
@@ -527,11 +557,12 @@ private fun SettingsScreenPreview() {
 }
 
 @Preview(name = "Apps tab", showBackground = true)
+@Preview(name = "Apps tab dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
 @Composable
 private fun SettingsScreenAppsPreview() {
     PureShotTheme {
         SettingsScreen(
-            state = SettingsState.Default,
+            state = SettingsState.Default.copy(perApp = previewPolicies()),
             tab = SettingsTab.APPS,
             appList = previewAppList(),
             snackbarHostState = remember { SnackbarHostState() },

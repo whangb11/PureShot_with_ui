@@ -1,7 +1,6 @@
 <resources>
     <string name="app_name">PureShot</string>
     <string name="app_description">Hide status bar, navigation bar, popups, PiP, toast &amp; more. Capture pure app screenshots on Android.</string>
-    <string name="settings_subtitle">Hide system UI for clean screenshots</string>
     <string name="settings_tab_features">Features</string>
     <string name="settings_tab_apps">Apps</string>
     <string name="settings_section_general">General</string>
@@ -18,10 +17,12 @@
     <string name="settings_overlays_title">Floating windows &amp; dialogs</string>
     <string name="settings_other_title">Other system UI</string>
     <string name="settings_other_summary">Volume panel, power menu, screenshot animation, etc.</string>
-    <string name="settings_effect_note">Changes take effect immediately, including windows that are already open.</string>
     <string name="settings_per_app_entry">Configure per app</string>
     <string name="settings_feature_override_count">%1$d app(s) overridden</string>
-    <string name="settings_app_override_count">%1$d feature override(s)</string>
+    <plurals name="settings_app_override_count">
+        <item quantity="one">%1$d feature override</item>
+        <item quantity="other">%1$d feature overrides</item>
+    </plurals>
     <string name="settings_tristate_inherit">Inherit</string>
     <string name="settings_tristate_hide">Hide</string>
     <string name="settings_tristate_show">Don’t hide</string>
@@ -29,24 +30,28 @@
     <string name="settings_tristate_master_off">Force off</string>
     <string name="settings_global_value_hidden">Global: hidden</string>
     <string name="settings_global_value_shown">Global: not hidden</string>
+    <string name="settings_global_feature_summary">Apps set to Inherit follow this.</string>
     <string name="settings_global_master_enabled">Global: PureShot is enabled</string>
     <string name="settings_global_master_disabled">Global: PureShot is disabled</string>
     <string name="settings_global_disabled_banner">PureShot is disabled globally. Per-app settings are saved but not applied.</string>
     <string name="settings_app_master_disabled_note">App master switch is off. Feature overrides are saved but not applied.</string>
-    <string name="settings_app_search_placeholder">Search name or package</string>
+    <string name="settings_app_search_placeholder">Search apps</string>
     <string name="settings_clear">Clear</string>
     <string name="settings_clear_search">Clear search</string>
-    <string name="settings_visibility_label">Show: %1$s</string>
-    <string name="settings_visibility_launcher">Apps with a launcher icon</string>
-    <string name="settings_visibility_user_installed">User-installed apps</string>
-    <string name="settings_visibility_all">All apps</string>
+    <string name="settings_filter_content_description">App filter: %1$s</string>
+    <string name="settings_visibility_launcher">Launcher</string>
+    <string name="settings_visibility_user_installed">User</string>
+    <string name="settings_visibility_all">All</string>
+    <plurals name="settings_app_count">
+        <item quantity="one">%1$d app</item>
+        <item quantity="other">%1$d apps</item>
+    </plurals>
     <string name="settings_apps_loading">Loading apps…</string>
     <string name="settings_apps_load_failed">Couldn’t load the app list.</string>
     <string name="settings_retry">Retry</string>
     <string name="settings_apps_empty">No apps match the current filter.</string>
     <string name="settings_open_app_details">Open app details</string>
     <string name="settings_app_system">System</string>
-    <string name="settings_app_updated_system">Updated system</string>
     <string name="settings_app_disabled">Disabled</string>
     <string name="settings_app_not_installed">This app is not installed.</string>
     <string name="settings_app_detail_master">App master switch</string>

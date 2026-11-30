@@ -11,6 +11,12 @@ data class AppEntry(
     val isUpdatedSystem: Boolean,
     val hasLauncher: Boolean,
     val enabled: Boolean,
+    /**
+     * Whether the package declares an application-level icon (`android:icon` / `android:roundIcon`).
+     * Activity-level icons are not included, so an app whose launcher activity overrides the icon is
+     * treated as icon-less here.
+     */
+    val hasIcon: Boolean = true,
 ) {
     /** Matches {@code (flags & (FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP)) == 0}. */
     val isUserInstalled: Boolean

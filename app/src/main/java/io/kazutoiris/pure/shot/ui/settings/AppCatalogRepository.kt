@@ -32,17 +32,31 @@ class AppCatalogRepository(context: Context) {
     }
 
     private fun ApplicationInfo.toEntry(launcherPackages: Set<String>): AppEntry {
-        val label = runCatching { packageManager.getApplicationLabel(this).toString() }
-            .getOrDefault(packageName)
+        val rawLabel = runCatching { packageManager.getApplicationLabel(this).toString() }
+            .getOrNull()
         return AppEntry(
             packageName = packageName,
-            label = label.ifBlank { packageName },
+            label = AppDisplayName.resolve(packageName, rawLabel),
             isSystem = (flags and ApplicationInfo.FLAG_SYSTEM) != 0,
             isUpdatedSystem = (flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0,
             hasLauncher = packageName in launcherPackages,
             enabled = enabled,
+            hasIcon = declaresIcon(),
         )
     }
+
+    /**
+     * Whether the package declares an application-level icon.
+     *
+     * [ApplicationInfo.icon] covers `android:icon`. Round icons are only exposed through the hidden
+     * `roundIconRes` field, so it is read defensively: when the platform blocks hidden fields the
+     * app is treated as icon-less and receives a generated avatar instead of the framework's
+     * default robot icon.
+     */
+    private fun ApplicationInfo.declaresIcon(): Boolean =
+        icon != 0 || runCatching {
+            ApplicationInfo::class.java.getField("roundIconRes").getInt(this) != 0
+        }.getOrDefault(false)
 
     /**
      * LauncherApps is the source of truth for "has a launcher icon"; PackageManager is only a

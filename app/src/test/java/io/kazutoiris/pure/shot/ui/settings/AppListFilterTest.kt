@@ -143,6 +143,44 @@ class AppListFilterTest {
         assertEquals(2, AppListFilter.apply(apps, AppListVisibility.ALL, "").size)
     }
 
+    @Test
+    fun derivedNamesCanBeSearchedByNameAndPackage() {
+        val packageName = "com.namenotprovided.somename"
+        val apps = listOf(
+            app(packageName, AppDisplayName.resolve(packageName, null), hasIcon = false),
+            app("com.example.camera", "Camera"),
+        )
+
+        assertEquals(
+            listOf(packageName),
+            AppListFilter.apply(apps, AppListVisibility.ALL, "somename").map { it.packageName },
+        )
+        assertEquals(
+            listOf(packageName),
+            AppListFilter.apply(apps, AppListVisibility.ALL, packageName).map { it.packageName },
+        )
+        assertEquals(
+            listOf(packageName),
+            AppListFilter.apply(apps, AppListVisibility.ALL, "namenotprovided")
+                .map { it.packageName },
+        )
+    }
+
+    @Test
+    fun derivedNamesParticipateInSorting() {
+        val derivedPackage = "com.namenotprovided.somename"
+        val apps = listOf(
+            app("com.example.zeta", "Zeta"),
+            app("com.example.alpha", "Alpha"),
+            app(derivedPackage, AppDisplayName.resolve(derivedPackage, null), hasIcon = false),
+        )
+
+        assertEquals(
+            listOf("com.example.alpha", derivedPackage, "com.example.zeta"),
+            AppListFilter.apply(apps, AppListVisibility.ALL, "").map { it.packageName },
+        )
+    }
+
     private fun app(
         packageName: String,
         label: String,
@@ -150,6 +188,7 @@ class AppListFilterTest {
         isUpdatedSystem: Boolean = false,
         hasLauncher: Boolean = true,
         enabled: Boolean = true,
+        hasIcon: Boolean = true,
     ) = AppEntry(
         packageName = packageName,
         label = label,
@@ -157,5 +196,6 @@ class AppListFilterTest {
         isUpdatedSystem = isUpdatedSystem,
         hasLauncher = hasLauncher,
         enabled = enabled,
+        hasIcon = hasIcon,
     )
 }
