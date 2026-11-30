@@ -15,13 +15,13 @@ import kotlinx.coroutines.withContext
  * The repository only reports facts (system/updated-system, launcher presence, enabled state);
  * visibility levels, search and ordering live in [AppListFilter] so they stay unit-testable.
  */
-class AppCatalogRepository(context: Context) {
+class AppCatalogRepository(context: Context) : AppCatalog {
 
     private val appContext = context.applicationContext ?: context
     private val packageManager = appContext.packageManager
     private val launcherApps = appContext.getSystemService(LauncherApps::class.java)
 
-    suspend fun loadApps(): List<AppEntry> = withContext(Dispatchers.IO) {
+    override suspend fun loadApps(): List<AppEntry> = withContext(Dispatchers.IO) {
         val launcherPackages = loadLauncherPackages()
         packageManager.getInstalledApplications(INSTALLED_FLAGS)
             .asSequence()

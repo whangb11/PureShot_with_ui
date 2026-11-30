@@ -1,9 +1,16 @@
 package io.kazutoiris.pure.shot.ui.settings
 
+import androidx.compose.runtime.Immutable
+import java.util.Locale
+
 /**
  * One installed application in the picker. Contains no Android types so filtering stays testable
  * on the JVM.
+ *
+ * [searchLabel] and [searchPackage] are lower-cased once at construction so typing in the search
+ * box does not allocate a new lowercase string for every app on every keystroke.
  */
+@Immutable
 data class AppEntry(
     val packageName: String,
     val label: String,
@@ -21,4 +28,8 @@ data class AppEntry(
     /** Matches {@code (flags & (FLAG_SYSTEM | FLAG_UPDATED_SYSTEM_APP)) == 0}. */
     val isUserInstalled: Boolean
         get() = !isSystem && !isUpdatedSystem
+
+    val searchLabel: String = label.lowercase(Locale.ROOT)
+
+    val searchPackage: String = packageName.lowercase(Locale.ROOT)
 }

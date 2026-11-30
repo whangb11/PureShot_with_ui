@@ -38,21 +38,24 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.pluralStringResource
@@ -72,6 +75,7 @@ import io.kazutoiris.pure.shot.R
 import io.kazutoiris.pure.shot.hook.AppPolicy
 import io.kazutoiris.pure.shot.hook.Feature
 import io.kazutoiris.pure.shot.hook.Override
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 /**
  * Shared picker used by the Apps tab and by [FeatureAppsScreen]. The search/filter bar stays outside
@@ -83,11 +87,46 @@ import io.kazutoiris.pure.shot.hook.Override
 @Composable
 internal fun AppListPane(
     appList: AppListUiState,
+    icons: AppIconStore,
     actions: SettingsActions,
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
     itemContent: @Composable (AppEntry) -> Unit,
 ) {
+    val currentApps by rememberUpdatedState(appList.filtered)
+    val rowIconSizePx = with(LocalDensity.current) { AppRowIconSize.roundToPx() }
+
+    // Warm icons just outside the viewport. The window is recomputed only when the visible range
+    // changes, and prefetch itself skips cached/in-flight entries, so flinging does not queue
+    // duplicate PackageManager calls.
+    LaunchedEffect(listState, icons, rowIconSizePx, appList.filtered) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull()?.index ?: -1
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            if (first < 0 || last < first) {
+                IntRange.EMPTY
+            } else {
+                (first - PREFETCH_DISTANCE).coerceAtLeast(0)..(last + PREFETCH_DISTANCE)
+            }
+        }
+            .distinctUntilChanged()
+            .collect { range ->
+                if (range.isEmpty()) return@collect
+                val apps = currentApps
+                if (apps.isEmpty()) return@collect
+                val end = range.last.coerceAtMost(apps.lastIndex)
+                val start = range.first.coerceAtMost(end)
+                if (start > end) return@collect
+                icons.prefetch(
+                    packageNames = apps.subList(start, end + 1)
+                        .filter { it.hasIcon }
+                        .map { it.packageName },
+                    sizePx = rowIconSizePx,
+                )
+            }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -135,7 +174,11 @@ internal fun AppListPane(
                 contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(items = appList.filtered, key = { it.packageName }) { app ->
+                items(
+                    items = appList.filtered,
+                    key = { it.packageName },
+                    contentType = { "app" },
+                ) { app ->
                     itemContent(app)
                 }
             }
@@ -316,27 +359,40 @@ private sealed interface IconUiState {
 /**
  * Three-state app icon: a neutral placeholder while a real icon loads, the bitmap when it is
  * available, and a generated package-derived avatar when the package has no icon (or loading
- * failed). Icon-less packages skip [loadIcon] entirely so the framework default robot icon is never
- * shown.
+ * failed). Icon-less packages skip [AppIconStore.load] entirely so the framework default robot icon
+ * is never shown.
  */
 @Composable
 private fun AppIcon(
     app: AppEntry,
-    loadIcon: suspend (String) -> ImageBitmap?,
+    icons: AppIconStore,
     size: Dp,
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = remember { RoundedCornerShape(10.dp) }
+    val sizePx = with(LocalDensity.current) { size.roundToPx() }.coerceAtLeast(1)
+    val initial = remember(app.packageName, app.hasIcon, sizePx, icons) {
+        initialIconState(app = app, icons = icons, sizePx = sizePx)
+    }
     val iconState by produceState<IconUiState>(
-        initialValue = if (app.hasIcon) IconUiState.Loading else IconUiState.Missing,
+        initialValue = initial,
         app.packageName,
         app.hasIcon,
+        sizePx,
+        icons,
     ) {
         if (!app.hasIcon) {
             value = IconUiState.Missing
             return@produceState
         }
-        value = IconUiState.Loading
-        val bitmap = loadIcon(app.packageName)
+        val cached = icons.peek(app.packageName, sizePx)
+        if (cached != null) {
+            value = IconUiState.Ready(cached)
+            return@produceState
+        }
+        if (value !is IconUiState.Ready) {
+            value = IconUiState.Loading
+        }
+        val bitmap = icons.load(app.packageName, sizePx)
         value = if (bitmap != null) IconUiState.Ready(bitmap) else IconUiState.Missing
     }
 
@@ -353,6 +409,14 @@ private fun AppIcon(
         IconUiState.Missing -> GeneratedAppIcon(packageName = app.packageName, size = size)
     }
 }
+
+private fun initialIconState(app: AppEntry, icons: AppIconStore, sizePx: Int): IconUiState =
+    when {
+        !app.hasIcon -> IconUiState.Missing
+        else -> icons.peek(app.packageName, sizePx)
+            ?.let(IconUiState::Ready)
+            ?: IconUiState.Loading
+    }
 
 @Composable
 private fun LoadingAppIcon(label: String, size: Dp, shape: Shape) {
@@ -398,50 +462,57 @@ private fun GeneratedAppIcon(packageName: String, size: Dp) {
 
 @Composable
 private fun AppBadges(app: AppEntry, modifier: Modifier = Modifier) {
-    val disabled = stringResource(R.string.settings_app_disabled)
-    val system = stringResource(R.string.settings_app_system)
-    val badges = buildList {
-        if (!app.enabled) {
-            add(disabled to (MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer))
-        }
-        // Updated system apps are still system apps; show one badge for both.
-        if (app.isSystem || app.isUpdatedSystem) {
-            add(
-                system to (
-                    MaterialTheme.colorScheme.secondaryContainer to
-                        MaterialTheme.colorScheme.onSecondaryContainer
-                    ),
-            )
-        }
-    }
-    if (badges.isEmpty()) {
+    val showDisabled = !app.enabled
+    // Updated system apps are still system apps; show one badge for both.
+    val showSystem = app.isSystem || app.isUpdatedSystem
+    if (!showDisabled && !showSystem) {
         return
     }
     Row(
         modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        badges.forEach { (label, colors) ->
-            Surface(
-                shape = RoundedCornerShape(4.dp),
-                color = colors.first,
-                contentColor = colors.second,
-            ) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                )
-            }
+        if (showDisabled) {
+            AppBadge(
+                text = stringResource(R.string.settings_app_disabled),
+                containerColor = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            )
         }
+        if (showSystem) {
+            AppBadge(
+                text = stringResource(R.string.settings_app_system),
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AppBadge(
+    text: String,
+    containerColor: Color,
+    contentColor: Color,
+) {
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = containerColor,
+        contentColor = contentColor,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
     }
 }
 
 @Composable
 internal fun AppHeader(
     app: AppEntry,
-    loadIcon: suspend (String) -> ImageBitmap?,
+    icons: AppIconStore,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
     onClickLabel: String? = null,
@@ -460,7 +531,7 @@ internal fun AppHeader(
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AppIcon(app = app, loadIcon = loadIcon, size = iconSize)
+        AppIcon(app = app, icons = icons, size = iconSize)
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -496,14 +567,14 @@ internal fun AppMasterCard(
     app: AppEntry,
     policy: AppPolicy,
     actions: SettingsActions,
-    loadIcon: suspend (String) -> ImageBitmap?,
+    icons: AppIconStore,
 ) {
     val overrideCount = policy.features.size
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp)) {
             AppHeader(
                 app = app,
-                loadIcon = loadIcon,
+                icons = icons,
                 onClick = { actions.openApp(app.packageName) },
                 onClickLabel = stringResource(R.string.settings_open_app_details),
                 trailing = {
@@ -562,6 +633,8 @@ private fun OverrideCountBadge(count: Int, modifier: Modifier = Modifier) {
 /**
  * Decorative disclosure chevron drawn on a 24dp canvas so it shares the count badge's optical
  * center (the `›` glyph has asymmetric font padding). Mirrored in RTL layouts.
+ *
+ * Two `drawLine` calls keep this allocation-free; a `Path` + `Stroke` was rebuilt on every frame.
  */
 @Composable
 private fun AppChevron(modifier: Modifier = Modifier) {
@@ -573,20 +646,25 @@ private fun AppChevron(modifier: Modifier = Modifier) {
             .then(if (isRtl) Modifier.scale(scaleX = -1f, scaleY = 1f) else Modifier)
             .clearAndSetSemantics { },
     ) {
-        val stroke = 2.dp.toPx()
-        val path = Path().apply {
-            moveTo(size.width * 0.36f, size.height * 0.22f)
-            lineTo(size.width * 0.64f, size.height * 0.50f)
-            lineTo(size.width * 0.36f, size.height * 0.78f)
-        }
-        drawPath(
-            path = path,
+        val strokeWidth = 2.dp.toPx()
+        val startX = size.width * 0.36f
+        val endX = size.width * 0.64f
+        val topY = size.height * 0.22f
+        val middleY = size.height * 0.50f
+        val bottomY = size.height * 0.78f
+        drawLine(
             color = color,
-            style = Stroke(
-                width = stroke,
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round,
-            ),
+            start = Offset(startX, topY),
+            end = Offset(endX, middleY),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = color,
+            start = Offset(endX, middleY),
+            end = Offset(startX, bottomY),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round,
         )
     }
 }
@@ -598,14 +676,14 @@ internal fun FeatureAppCard(
     app: AppEntry,
     policy: AppPolicy,
     actions: SettingsActions,
-    loadIcon: suspend (String) -> ImageBitmap?,
+    icons: AppIconStore,
 ) {
     val masterOff = policy.master == Override.OFF
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp)) {
             AppHeader(
                 app = app,
-                loadIcon = loadIcon,
+                icons = icons,
             )
             Spacer(modifier = Modifier.height(8.dp))
             FeatureOverrideSelector(
@@ -624,3 +702,9 @@ internal fun FeatureAppCard(
         }
     }
 }
+
+/** Matches [AppHeader]'s default icon size; used for prefetch rasterization. */
+private val AppRowIconSize = 40.dp
+
+/** Number of rows before/after the viewport that are warmed while scrolling. */
+private const val PREFETCH_DISTANCE = 8

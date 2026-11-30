@@ -36,11 +36,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -88,9 +91,7 @@ fun SettingsRoute(
             reloadSystemHooks = viewModel::reloadSystemHooks,
         )
     }
-    val loadIcon: suspend (String) -> ImageBitmap? = remember(viewModel) {
-        { packageName -> viewModel.loadIcon(packageName) }
-    }
+    val icons = viewModel.iconStore
 
     // Owned by the route so list screens keep their position across navigation. The effect only
     // runs when the query or visibility actually changes, not when a screen is re-entered.
@@ -128,7 +129,7 @@ fun SettingsRoute(
             hotReload = hotReload,
             snackbarHostState = snackbarHostState,
             actions = actions,
-            loadIcon = loadIcon,
+            icons = icons,
             listState = appsListState,
         )
 
@@ -138,7 +139,7 @@ fun SettingsRoute(
             appList = appList,
             snackbarHostState = snackbarHostState,
             actions = actions,
-            loadIcon = loadIcon,
+            icons = icons,
             listState = featureAppsListState,
         )
 
@@ -148,12 +149,12 @@ fun SettingsRoute(
             appList = appList,
             snackbarHostState = snackbarHostState,
             actions = actions,
-            loadIcon = loadIcon,
+            icons = icons,
         )
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun SettingsScreen(
     state: SettingsState,
@@ -161,7 +162,7 @@ fun SettingsScreen(
     appList: AppListUiState,
     snackbarHostState: SnackbarHostState,
     actions: SettingsActions,
-    loadIcon: suspend (String) -> ImageBitmap?,
+    icons: AppIconStore,
     hotReload: HotReloadUiState = HotReloadUiState(),
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
@@ -169,7 +170,7 @@ fun SettingsScreen(
     var showResetDialog by rememberSaveable { mutableStateOf(false) }
 
     Scaffold(
-        modifier = modifier,
+        modifier = modifier.semantics { testTagsAsResourceId = true },
         topBar = {
             TopAppBar(
                 title = { Text(text = stringResource(R.string.app_name)) },
@@ -198,6 +199,7 @@ fun SettingsScreen(
                 Tab(
                     selected = tab == SettingsTab.APPS,
                     onClick = { actions.selectTab(SettingsTab.APPS) },
+                    modifier = Modifier.testTag("settings_tab_apps"),
                     text = { Text(text = stringResource(R.string.settings_tab_apps)) },
                 )
             }
@@ -214,7 +216,7 @@ fun SettingsScreen(
                     state = state,
                     appList = appList,
                     actions = actions,
-                    loadIcon = loadIcon,
+                    icons = icons,
                     modifier = Modifier.weight(1f),
                     listState = listState,
                 )
@@ -346,10 +348,12 @@ private fun AppsTab(
     state: SettingsState,
     appList: AppListUiState,
     actions: SettingsActions,
-    loadIcon: suspend (String) -> ImageBitmap?,
+    icons: AppIconStore,
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
 ) {
+    // Capture only the policy map so item lambdas do not pin the whole SettingsState.
+    val policies = state.perApp
     Column(modifier = modifier.fillMaxSize()) {
         if (!state.moduleEnabled) {
             GlobalDisabledBanner(
@@ -358,15 +362,16 @@ private fun AppsTab(
         }
         AppListPane(
             appList = appList,
+            icons = icons,
             actions = actions,
             modifier = Modifier.weight(1f),
             listState = listState,
         ) { app ->
             AppMasterCard(
                 app = app,
-                policy = state.perApp[app.packageName] ?: AppPolicy.DEFAULT,
+                policy = policies[app.packageName] ?: AppPolicy.DEFAULT,
                 actions = actions,
-                loadIcon = loadIcon,
+                icons = icons,
             )
         }
     }
@@ -551,7 +556,7 @@ private fun SettingsScreenPreview() {
             appList = previewAppList(),
             snackbarHostState = remember { SnackbarHostState() },
             actions = SettingsActions(),
-            loadIcon = { null },
+            icons = NoOpAppIconStore,
         )
     }
 }
@@ -567,7 +572,7 @@ private fun SettingsScreenAppsPreview() {
             appList = previewAppList(),
             snackbarHostState = remember { SnackbarHostState() },
             actions = SettingsActions(),
-            loadIcon = { null },
+            icons = NoOpAppIconStore,
         )
     }
 }
@@ -582,7 +587,7 @@ private fun SettingsScreenMasterOffPreview() {
             appList = previewAppList(),
             snackbarHostState = remember { SnackbarHostState() },
             actions = SettingsActions(),
-            loadIcon = { null },
+            icons = NoOpAppIconStore,
         )
     }
 }

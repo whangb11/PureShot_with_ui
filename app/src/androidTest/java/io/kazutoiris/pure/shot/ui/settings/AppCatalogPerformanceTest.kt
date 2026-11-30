@@ -10,6 +10,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.math.roundToInt
 
 /**
  * Phase 6 performance probe: reports catalog size, filtering cost and the icon-cache memory
@@ -35,24 +36,38 @@ class AppCatalogPerformanceTest {
         val userInstalled = AppListFilter.apply(apps, AppListVisibility.USER_INSTALLED, "")
 
         val iconLoader = AppIconLoader(context)
+        val iconSizePx = (40 * context.resources.displayMetrics.density).roundToInt()
+        val iconTargets = all.take(MAX_ICONS)
         collectGarbage()
         val memoryBefore = Debug.getPss()
         val iconStart = SystemClock.elapsedRealtime()
-        val icons = runBlocking { all.take(MAX_ICONS).map { iconLoader.load(it.packageName) } }
+        val icons = runBlocking {
+            iconTargets.map { iconLoader.load(it.packageName, iconSizePx) }
+        }
         val iconMs = SystemClock.elapsedRealtime() - iconStart
+        val cachedPeek = iconTargets.count {
+            iconLoader.peek(it.packageName, iconSizePx) != null
+        }
+        val secondStart = SystemClock.elapsedRealtime()
+        val secondIcons = runBlocking {
+            iconTargets.map { iconLoader.load(it.packageName, iconSizePx) }
+        }
+        val secondIconMs = SystemClock.elapsedRealtime() - secondStart
         collectGarbage()
         val memoryAfter = Debug.getPss()
-        iconLoader.clear()
+        iconLoader.close()
 
         Log.i(
             TAG,
             "apps=${apps.size} all=${all.size} launcher=${launcher.size} " +
                 "userInstalled=${userInstalled.size} loadMs=$loadMs icons=${icons.count { it != null }} " +
-                "iconMs=$iconMs pssDeltaKb=${memoryAfter - memoryBefore}",
+                "iconMs=$iconMs secondIconMs=$secondIconMs cachedPeek=$cachedPeek/${iconTargets.size} " +
+                "secondIcons=${secondIcons.count { it != null }} pssDeltaKb=${memoryAfter - memoryBefore}",
         )
 
         assertTrue("catalog should contain at least one app", apps.isNotEmpty())
         assertTrue("all-apps filter should include the catalog", all.size == apps.size)
+        assertTrue("at least one icon should be cached", cachedPeek > 0)
     }
 
     private fun collectGarbage() {

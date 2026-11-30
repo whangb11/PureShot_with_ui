@@ -14,7 +14,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -34,10 +33,11 @@ fun FeatureAppsScreen(
     appList: AppListUiState,
     snackbarHostState: SnackbarHostState,
     actions: SettingsActions,
-    loadIcon: suspend (String) -> ImageBitmap?,
+    icons: AppIconStore,
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
 ) {
+    val policies = state.perApp
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -76,17 +76,17 @@ fun FeatureAppsScreen(
             )
             AppListPane(
                 appList = appList,
+                icons = icons,
                 actions = actions,
                 modifier = Modifier.weight(1f),
                 listState = listState,
             ) { app ->
-                val policy = state.perApp[app.packageName] ?: AppPolicy.DEFAULT
                 FeatureAppCard(
                     feature = feature,
                     app = app,
-                    policy = policy,
+                    policy = policies[app.packageName] ?: AppPolicy.DEFAULT,
                     actions = actions,
-                    loadIcon = loadIcon,
+                    icons = icons,
                 )
             }
         }

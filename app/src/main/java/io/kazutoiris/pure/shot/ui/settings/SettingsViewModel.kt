@@ -1,13 +1,15 @@
 package io.kazutoiris.pure.shot.ui.settings
 
 import android.app.Application
-import androidx.compose.ui.graphics.ImageBitmap
+import android.os.Trace
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.kazutoiris.pure.shot.hook.Feature
 import io.kazutoiris.pure.shot.hook.Override
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -16,11 +18,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class SettingsTab {
     FEATURES,
@@ -33,12 +39,16 @@ sealed interface SettingsDestination {
     data class AppDetail(val packageName: String) : SettingsDestination
 }
 
+@OptIn(FlowPreview::class)
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = SettingsRepository(application)
-    private val catalog = AppCatalogRepository(application)
+    private val catalog: AppCatalog = AppCatalogProvider.create(application)
     private val iconLoader = AppIconLoader(application)
     private val hotReloadManager = HotReloadManager { repository.service.value }
+
+    /** Icons exposed to the settings screens; [AppIconLoader] owns the cache and lifecycle. */
+    val iconStore: AppIconStore = iconLoader
 
     val state: StateFlow<SettingsState> = repository.state
 
@@ -56,20 +66,50 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val _appsLoading = MutableStateFlow(false)
     private val _appsFailed = MutableStateFlow(false)
 
-    val appListState: StateFlow<AppListUiState> = combine(
+    private val visibility = repository.state
+        .map { it.appListVisibility }
+        .distinctUntilChanged()
+
+    /**
+     * Query used for filtering. The text field itself reads the immediate [_query] value; only the
+     * result list waits for the debounce so typing stays responsive.
+     */
+    private val debouncedQuery = _query
+        .debounce(QUERY_DEBOUNCE_MS)
+        .onStart { emit(_query.value) }
+        .distinctUntilChanged()
+
+    /** Sorting is done once when the catalog loads; typing only re-runs the O(n) filter. */
+    private val filteredApps: Flow<List<AppEntry>> = combine(
         _apps,
+        debouncedQuery,
+        visibility,
+    ) { apps, query, level ->
+        Trace.beginSection("AppListFilter.filter")
+        try {
+            AppListFilter.filter(apps, level, query)
+        } finally {
+            Trace.endSection()
+        }
+    }.flowOn(Dispatchers.Default)
+
+    private val listMeta = combine(_apps, _appsLoading, _appsFailed) { apps, loading, failed ->
+        Triple(apps, loading, failed)
+    }
+
+    val appListState: StateFlow<AppListUiState> = combine(
+        listMeta,
         _query,
-        _appsLoading,
-        _appsFailed,
-        repository.state.map { it.appListVisibility }.distinctUntilChanged(),
-    ) { apps, query, loading, failed, visibility ->
+        visibility,
+        filteredApps,
+    ) { (apps, loading, failed), query, level, filtered ->
         AppListUiState(
             apps = apps,
-            filtered = AppListFilter.apply(apps, visibility, query),
+            filtered = filtered,
             query = query,
             loading = loading,
             failed = failed,
-            visibility = visibility,
+            visibility = level,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -190,8 +230,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    suspend fun loadIcon(packageName: String): ImageBitmap? = iconLoader.load(packageName)
-
     /** Re-queries the framework for a `system` target; used on resume and after reconnect. */
     fun refreshHotReloadAvailability() {
         viewModelScope.launch {
@@ -231,8 +269,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         loadJob = viewModelScope.launch {
             try {
                 val apps = runCatching { catalog.loadApps() }
-                apps.onSuccess {
-                    _apps.value = it
+                apps.onSuccess { loaded ->
+                    // Collator sorting is the expensive part; do it once off the main thread.
+                    val sorted = withContext(Dispatchers.Default) {
+                        Trace.beginSection("AppListFilter.sort")
+                        try {
+                            AppListFilter.sort(loaded)
+                        } finally {
+                            Trace.endSection()
+                        }
+                    }
+                    _apps.value = sorted
                     lastLoadedAt = System.currentTimeMillis()
                 }.onFailure {
                     _appsFailed.value = true
@@ -256,12 +303,13 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         repository.close()
-        iconLoader.clear()
+        iconLoader.close()
         super.onCleared()
     }
 
     private companion object {
         const val REFRESH_INTERVAL_MS = 15_000L
+        const val QUERY_DEBOUNCE_MS = 120L
     }
 }
 

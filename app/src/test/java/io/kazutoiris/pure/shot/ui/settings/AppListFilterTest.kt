@@ -181,6 +181,34 @@ class AppListFilterTest {
         )
     }
 
+    @Test
+    fun filterPreservesTheGivenCatalogOrder() {
+        val preSorted = listOf(
+            app("com.example.zeta", "Zeta"),
+            app("com.example.alpha", "Alpha"),
+        )
+
+        assertEquals(
+            listOf("com.example.zeta", "com.example.alpha"),
+            AppListFilter.filter(preSorted, AppListVisibility.ALL, "").map { it.packageName },
+        )
+    }
+
+    @Test
+    fun sortOrdersByLabelAndExcludesOwnPackage() {
+        val own = "io.kazutoiris.pure.shot"
+        val apps = listOf(
+            app("com.example.zeta", "Zeta"),
+            app(own, "PureShot"),
+            app("com.example.alpha", "Alpha"),
+        )
+
+        assertEquals(
+            listOf("com.example.alpha", "com.example.zeta"),
+            AppListFilter.sort(apps, excludedPackages = setOf(own)).map { it.packageName },
+        )
+    }
+
     private fun app(
         packageName: String,
         label: String,

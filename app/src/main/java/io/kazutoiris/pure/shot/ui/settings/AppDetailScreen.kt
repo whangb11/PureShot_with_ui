@@ -30,7 +30,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -49,7 +48,7 @@ fun AppDetailScreen(
     appList: AppListUiState,
     snackbarHostState: SnackbarHostState,
     actions: SettingsActions,
-    loadIcon: suspend (String) -> ImageBitmap?,
+    icons: AppIconStore,
     modifier: Modifier = Modifier,
 ) {
     val app = appList.apps.firstOrNull { it.packageName == packageName }
@@ -89,7 +88,7 @@ fun AppDetailScreen(
                         if (app != null) {
                             AppHeader(
                                 app = app,
-                                loadIcon = loadIcon,
+                                icons = icons,
                                 iconSize = 56.dp,
                             )
                         } else {

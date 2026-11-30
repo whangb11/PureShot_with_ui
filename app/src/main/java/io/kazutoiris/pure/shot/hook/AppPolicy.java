@@ -1,5 +1,7 @@
 package io.kazutoiris.pure.shot.hook;
 
+import androidx.compose.runtime.Immutable;
+
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.Map;
@@ -12,6 +14,7 @@ import java.util.Objects;
  * master does not force features on: it only lifts an application-level disable. Feature values
  * override the global switch in both directions when present.
  */
+@Immutable
 public final class AppPolicy {
 
 	public static final AppPolicy DEFAULT =
