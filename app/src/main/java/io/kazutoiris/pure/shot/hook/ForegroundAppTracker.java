@@ -3,6 +3,7 @@ package io.kazutoiris.pure.shot.hook;
 import android.content.ComponentName;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.lang.reflect.Field;
@@ -25,14 +26,23 @@ public final class ForegroundAppTracker {
 
 	private static final String TAG = "PureShot";
 
+	/** Fallback cadence used only when no KeyguardController transition hook could be installed. */
+	private static final long KEYGUARD_FALLBACK_POLL_MS = 2000L;
+	/** Retry delay when the KeyguardController could not be resolved; avoids repeated reflection. */
+	private static final long KEYGUARD_RETRY_MS = 30_000L;
+
 	private final XposedInterface xposed;
 	private final Runnable onForegroundChanged;
 	private final Handler handler = new Handler(Looper.getMainLooper());
-
-	private static final long KEYGUARD_POLL_MS = 1000L;
+	private final Runnable keyguardPoll = this::pollKeyguardState;
+	private final Runnable keyguardCheck = this::checkKeyguardState;
 
 	private volatile String currentPackage;
 	private volatile boolean stopped;
+	private volatile boolean moduleEnabled = true;
+	private boolean keyguardEventDriven;
+	private long keyguardRetryAt;
+	private Object lastResumeRecord;
 	private Boolean lastKeyguardShowing;
 	private Field packageNameField;
 	private Field activityComponentField;
@@ -53,6 +63,8 @@ public final class ForegroundAppTracker {
 		if (stopped) {
 			return;
 		}
+		// Install the event hook first; a failure only degrades to the polling fallback.
+		keyguardEventDriven = installKeyguardHooks(classLoader);
 		try {
 			Class<?> atmClass = Reflect.findClass(
 					"com.android.server.wm.ActivityTaskManagerService", classLoader);
@@ -94,7 +106,9 @@ public final class ForegroundAppTracker {
 					});
 
 			handler.post(this::readInitialState);
-			handler.post(this::pollKeyguardState);
+			if (!keyguardEventDriven) {
+				handler.postDelayed(keyguardPoll, KEYGUARD_FALLBACK_POLL_MS);
+			}
 			xposed.log(Log.INFO, TAG, "foreground app tracker hooked");
 		} catch (Throwable t) {
 			logOnce(Log.WARN, "failed to install foreground app tracker", t);
@@ -102,13 +116,80 @@ public final class ForegroundAppTracker {
 	}
 
 	/**
-	 * Locking does not always resume a new activity, so keyguard transitions do not reach the
-	 * resume hook. Poll the resolved KeyguardController on the main looper and notify the policy
-	 * when the state flips, so the System UI fallback (or the restored app policy) is applied
-	 * immediately.
+	 * Hooks the KeyguardController state setters so lock/AOD transitions reach the policy without
+	 * polling. Android 12-17 expose {@code setKeyguardShown(...)}; OEM builds may use another
+	 * signature, so methods are selected by name and every match is hooked.
+	 *
+	 * @return true when at least one transition method was hooked
+	 */
+	private boolean installKeyguardHooks(ClassLoader classLoader) {
+		Class<?> controllerClass = Reflect.findClass(
+				"com.android.server.wm.KeyguardController", classLoader);
+		if (controllerClass == null) {
+			logOnce(Log.WARN, "KeyguardController unavailable, falling back to polling", null);
+			return false;
+		}
+		int hooked = 0;
+		for (Method method : controllerClass.getDeclaredMethods()) {
+			String name = method.getName();
+			if (!"setKeyguardShown".equals(name) && !"setKeyguardShowing".equals(name)) {
+				continue;
+			}
+			try {
+				xposed.hook(method)
+						.setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+						.intercept(chain -> {
+							Object result = chain.proceed();
+							try {
+								onKeyguardEvent();
+							} catch (Throwable t) {
+								logOnce(Log.WARN, "keyguard event dispatch failed", t);
+							}
+							return result;
+						});
+				hooked++;
+			} catch (Throwable t) {
+				logOnce(Log.WARN, "failed to hook KeyguardController#" + name, t);
+			}
+		}
+		if (hooked > 0) {
+			xposed.log(Log.INFO, TAG, "keyguard events hooked (" + hooked + " method(s))");
+			return true;
+		}
+		xposed.log(Log.INFO, TAG, "no keyguard event method hooked, falling back to polling");
+		return false;
+	}
+
+	/**
+	 * Called from the WMS thread by the keyguard hooks. Several overloads can fire back to back, so
+	 * the work is collapsed into one main-thread check instead of running policy logic inline.
+	 */
+	private void onKeyguardEvent() {
+		if (stopped) {
+			return;
+		}
+		handler.removeCallbacks(keyguardCheck);
+		handler.post(keyguardCheck);
+	}
+
+	/**
+	 * Fallback poller, used only when no KeyguardController transition hook could be installed.
+	 * Locking does not always resume a new activity, so transitions must still be observed.
 	 */
 	private void pollKeyguardState() {
-		if (stopped) {
+		if (stopped || !moduleEnabled) {
+			return;
+		}
+		checkKeyguardState();
+		handler.removeCallbacks(keyguardPoll);
+		handler.postDelayed(keyguardPoll, nextKeyguardPollDelayMs());
+	}
+
+	/**
+	 * Event-driven (or polled) keyguard check; notifies the policy only when the state flips.
+	 */
+	private void checkKeyguardState() {
+		if (stopped || !moduleEnabled) {
 			return;
 		}
 		boolean showing = isKeyguardShowing();
@@ -125,7 +206,10 @@ public final class ForegroundAppTracker {
 				}
 			}
 		}
-		handler.postDelayed(this::pollKeyguardState, KEYGUARD_POLL_MS);
+	}
+
+	private long nextKeyguardPollDelayMs() {
+		return keyguardMethod == null ? KEYGUARD_RETRY_MS : KEYGUARD_FALLBACK_POLL_MS;
 	}
 
 	public String packageForPolicy() {
@@ -138,7 +222,35 @@ public final class ForegroundAppTracker {
 
 	public void shutdown() {
 		stopped = true;
+		lastResumeRecord = null;
 		handler.removeCallbacksAndMessages(null);
+	}
+
+	/**
+	 * Gates the tracker on the global master switch. Called from the policy callback, so it must be
+	 * safe from any thread; all state changes are moved to the main looper.
+	 */
+	public void setModuleEnabled(boolean enabled) {
+		if (moduleEnabled == enabled) {
+			return;
+		}
+		moduleEnabled = enabled;
+		handler.post(() -> {
+			if (stopped) {
+				return;
+			}
+			handler.removeCallbacks(keyguardCheck);
+			handler.removeCallbacks(keyguardPoll);
+			if (!enabled) {
+				return;
+			}
+			// Re-enabling: refresh the foreground app, then resume the fallback poller if needed.
+			readInitialState();
+			handler.post(keyguardCheck);
+			if (!keyguardEventDriven) {
+				handler.postDelayed(keyguardPoll, KEYGUARD_FALLBACK_POLL_MS);
+			}
+		});
 	}
 
 	/**
@@ -190,9 +302,17 @@ public final class ForegroundAppTracker {
 	 */
 	private boolean isKeyguardShowing() {
 		Method method = keyguardMethod;
-		if (method == null && !keyguardResolved) {
+		if (method == null) {
+			long now = SystemClock.elapsedRealtime();
+			if (now < keyguardRetryAt) {
+				return false;
+			}
 			resolveKeyguardController();
 			method = keyguardMethod;
+			if (method == null) {
+				keyguardRetryAt = now + KEYGUARD_RETRY_MS;
+				return false;
+			}
 		}
 		Object controller = keyguardController;
 		if (method == null || controller == null) {
@@ -257,18 +377,23 @@ public final class ForegroundAppTracker {
 	}
 
 	private String updateFromRecord(Object record) {
-		if (record == null || stopped) {
+		if (record == null || stopped || !moduleEnabled) {
 			return null;
+		}
+		// The package of an ActivityRecord never changes, so an identity hit can reuse the last read.
+		if (record == lastResumeRecord && currentPackage != null) {
+			return currentPackage;
 		}
 		String packageName = packageOf(record);
 		if (packageName == null || packageName.isEmpty()) {
 			return null;
 		}
+		lastResumeRecord = record;
 		if (packageName.equals(currentPackage)) {
 			return packageName;
 		}
 		currentPackage = packageName;
-		xposed.log(Log.INFO, TAG, "foreground app -> " + packageName);
+		xposed.log(Log.DEBUG, TAG, "foreground app -> " + packageName);
 		Runnable callback = onForegroundChanged;
 		if (callback != null) {
 			try {

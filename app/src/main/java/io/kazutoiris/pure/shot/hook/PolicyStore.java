@@ -6,6 +6,7 @@ import android.util.Log;
 
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
 import io.github.libxposed.api.XposedInterface;
@@ -27,6 +28,13 @@ import io.kazutoiris.pure.shot.PrefKeys;
 public final class PolicyStore {
 
 	private static final String TAG = "PureShot";
+
+	/**
+	 * Safety net for frameworks that drop listener callbacks. Deliberately kept short: the decoded
+	 * per-app payload is cached by {@link PerAppConfigCache}, so a TTL re-read no longer pays the
+	 * JSON decode cost, and a longer TTL would only delay settings changes reaching system_server.
+	 * Expiry is evaluated lazily on the next {@link #get()}; it never schedules work by itself.
+	 */
 	private static final long TTL_MS = 5000L;
 	private static final int MAX_WARNING_LOGS = 32;
 
@@ -34,6 +42,7 @@ public final class PolicyStore {
 	private final Runnable onChanged;
 	private final SharedPreferences.OnSharedPreferenceChangeListener changeListener;
 	private final Set<String> loggedWarnings = ConcurrentHashMap.newKeySet();
+	private final PerAppConfigCache perAppCache = new PerAppConfigCache();
 
 	private volatile Snapshot snapshot;
 	private SharedPreferences prefs;
@@ -67,6 +76,14 @@ public final class PolicyStore {
 
 	public boolean isEnabled(Feature feature, String packageName) {
 		return get().isEnabled(feature, packageName);
+	}
+
+	/**
+	 * True only when the global master switch is on. Uses the same TTL snapshot as policy reads, so
+	 * repeated calls within one TTL window never touch remote preferences again.
+	 */
+	public boolean isModuleEnabled() {
+		return get().isModuleEnabled();
 	}
 
 	public Snapshot get() {
@@ -120,7 +137,7 @@ public final class PolicyStore {
 				current.registerOnSharedPreferenceChangeListener(changeListener);
 				prefs = current;
 			}
-			return Snapshot.from(current, now, this::logWarningOnce);
+			return Snapshot.from(current, now, this::logWarningOnce, perAppCache::decode);
 		} catch (Throwable t) {
 			logFailureOnce(t);
 			return Snapshot.defaults(now);
@@ -173,6 +190,14 @@ public final class PolicyStore {
 		}
 
 		static Snapshot from(SharedPreferences prefs, long loadedAt, Consumer<String> warning) {
+			return from(prefs, loadedAt, warning, PerAppConfig::decode);
+		}
+
+		static Snapshot from(SharedPreferences prefs, long loadedAt, Consumer<String> warning,
+				BiFunction<String, Consumer<String>, PerAppConfig> decoder) {
+			PerAppConfig perApp = decoder.apply(
+					readString(prefs, PrefKeys.KEY_PER_APP_CONFIG, PrefKeys.DEFAULT_PER_APP_CONFIG),
+					warning);
 			return new Snapshot(
 					readBoolean(prefs, PrefKeys.KEY_MODULE_ENABLED, PrefKeys.DEFAULT_MODULE_ENABLED),
 					readBoolean(prefs, PrefKeys.KEY_HIDE_STATUS_BAR, PrefKeys.DEFAULT_HIDE_STATUS_BAR),
@@ -181,10 +206,7 @@ public final class PolicyStore {
 					readBoolean(prefs, PrefKeys.KEY_HIDE_TOAST, PrefKeys.DEFAULT_HIDE_TOAST),
 					readBoolean(prefs, PrefKeys.KEY_HIDE_OVERLAYS, PrefKeys.DEFAULT_HIDE_OVERLAYS),
 					readBoolean(prefs, PrefKeys.KEY_HIDE_OTHER_SYSTEM_UI, PrefKeys.DEFAULT_HIDE_OTHER_SYSTEM_UI),
-					PerAppConfig.decode(
-							readString(prefs, PrefKeys.KEY_PER_APP_CONFIG,
-									PrefKeys.DEFAULT_PER_APP_CONFIG),
-							warning),
+					perApp,
 					loadedAt
 			);
 		}

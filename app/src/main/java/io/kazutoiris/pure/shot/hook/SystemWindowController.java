@@ -9,12 +9,14 @@ import android.view.WindowManager;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import io.github.libxposed.api.XposedInterface;
 
@@ -30,6 +32,9 @@ public final class SystemWindowController {
 
 	private static final String TAG = "PureShot";
 
+	/** Coalesces a burst of window registrations into one apply pass. */
+	private static final long WINDOW_REGISTER_DEBOUNCE_MS = 50L;
+
 	private final XposedInterface xposed;
 	private final PolicyStore policyStore;
 	private final ForegroundAppTracker foregroundTracker;
@@ -37,15 +42,26 @@ public final class SystemWindowController {
 	private final Map<SurfaceControl, Entry> registry = new WeakHashMap<>();
 	private final Set<String> loggedFailures = ConcurrentHashMap.newKeySet();
 	private final Method setSkipScreenshot;
+	private final Runnable applyRunnable = this::applyNow;
+	private final AtomicLong registryGeneration = new AtomicLong();
+	private final boolean[] lastDesired = new boolean[Feature.values().length];
 
 	private volatile boolean stopped;
+	private volatile boolean moduleEnabled = true;
+	private volatile boolean revertPending;
 	private boolean applyScheduled;
+	private long lastAppliedGeneration = -1L;
+	private boolean hasLastPolicy;
+	private String lastPackage = ForegroundAppTracker.FALLBACK_PACKAGE;
 
 	public SystemWindowController(XposedInterface xposed, ClassLoader classLoader,
 			PolicyStore policyStore, ForegroundAppTracker foregroundTracker) {
 		this.xposed = xposed;
 		this.policyStore = policyStore;
 		this.foregroundTracker = foregroundTracker;
+		// Seed the gate from the real master switch so a user who disabled the module does not get
+		// one default apply pass from boot-time window registration.
+		this.moduleEnabled = policyStore == null || policyStore.isModuleEnabled();
 		Class<?> transactionClass = Reflect.findClass(
 				"android.view.SurfaceControl$Transaction", classLoader);
 		this.setSkipScreenshot = Reflect.findMethod(transactionClass, "setSkipScreenshot",
@@ -75,14 +91,35 @@ public final class SystemWindowController {
 				entry.feature = feature;
 			}
 		}
-		requestApply();
+		registryGeneration.incrementAndGet();
+		requestApplyDebounced();
 	}
 
 	/**
-	 * Coalesces policy/foreground changes into a single main-thread pass.
+	 * Coalesces policy/foreground changes into a single main-thread pass. An already queued delayed
+	 * pass is promoted to run immediately.
 	 */
 	public void requestApply() {
 		if (stopped || setSkipScreenshot == null) {
+			return;
+		}
+		if (!moduleEnabled && !revertPending) {
+			return;
+		}
+		synchronized (this) {
+			handler.removeCallbacks(applyRunnable);
+			applyScheduled = true;
+		}
+		handler.post(applyRunnable);
+	}
+
+	/**
+	 * Throttles window-registration bursts: the first registration schedules a pass after a short
+	 * delay and later registrations only merge into it, so a stream of new windows cannot postpone
+	 * the pass forever.
+	 */
+	private void requestApplyDebounced() {
+		if (stopped || setSkipScreenshot == null || !moduleEnabled) {
 			return;
 		}
 		synchronized (this) {
@@ -91,7 +128,7 @@ public final class SystemWindowController {
 			}
 			applyScheduled = true;
 		}
-		handler.post(this::applyNow);
+		handler.postDelayed(applyRunnable, WINDOW_REGISTER_DEBOUNCE_MS);
 	}
 
 	/**
@@ -114,8 +151,31 @@ public final class SystemWindowController {
 		synchronized (registry) {
 			registry.clear();
 		}
+		moduleEnabled = false;
+		revertPending = false;
+		lastAppliedGeneration = -1L;
+		hasLastPolicy = false;
 		// Intentionally do not clear SKIP_SCREENSHOT here: during hot reload the old generation
 		// stays in place until the new one re-applies, avoiding a visible flash of system bars.
+	}
+
+	/**
+	 * Gates the controller on the global master switch. Called from the policy callback, so it must
+	 * be safe from any thread; the actual state change and revert pass run on the main looper.
+	 */
+	public void setModuleEnabled(boolean enabled) {
+		if (moduleEnabled == enabled) {
+			return;
+		}
+		moduleEnabled = enabled;
+		handler.post(() -> {
+			if (stopped) {
+				return;
+			}
+			hasLastPolicy = false;      // force a full pass in both directions
+			revertPending = !enabled;   // disabling must run one revert pass
+			requestApply();
+		});
 	}
 
 	private void applyNow() {
@@ -125,12 +185,38 @@ public final class SystemWindowController {
 		synchronized (this) {
 			applyScheduled = false;
 		}
-		String packageName = foregroundTracker != null
+
+		boolean enabled = moduleEnabled;
+		if (!enabled && !revertPending) {
+			return;
+		}
+
+		long generation = registryGeneration.get();
+		String packageName = enabled && foregroundTracker != null
 				? foregroundTracker.packageForPolicy()
 				: ForegroundAppTracker.FALLBACK_PACKAGE;
 
-		List<SurfaceControl> targets = new ArrayList<>();
-		List<Boolean> desiredValues = new ArrayList<>();
+		// Resolve the policy vector once per pass instead of once per window.
+		boolean[] desired = new boolean[Feature.values().length];
+		if (enabled && policyStore != null) {
+			PolicyStore.Snapshot snapshot = policyStore.get();
+			for (Feature feature : Feature.configurable()) {
+				desired[feature.ordinal()] = snapshot.isEnabled(feature, packageName);
+			}
+		}
+
+		// Same effective policy and no new window registration: nothing to do.
+		if (enabled && !revertPending
+				&& generation == lastAppliedGeneration
+				&& hasLastPolicy
+				&& Arrays.equals(desired, lastDesired)) {
+			lastPackage = packageName;
+			xposed.log(Log.DEBUG, TAG, "apply skipped (unchanged), foreground=" + lastPackage);
+			return;
+		}
+
+		// Collect under the registry lock; validity checks and SurfaceFlinger calls stay outside.
+		List<Target> targets = new ArrayList<>();
 		synchronized (registry) {
 			Iterator<Map.Entry<SurfaceControl, Entry>> iterator = registry.entrySet().iterator();
 			while (iterator.hasNext()) {
@@ -141,54 +227,71 @@ public final class SystemWindowController {
 					iterator.remove();
 					continue;
 				}
-				boolean desired = policyStore != null
-						&& policyStore.isEnabled(entry.feature, packageName);
-				if (entry.appliedSkip != null && entry.appliedSkip == desired) {
+				boolean want = enabled && desired[entry.feature.ordinal()];
+				if (entry.appliedSkip != null && entry.appliedSkip == want) {
 					continue;
 				}
-				targets.add(surface);
-				desiredValues.add(desired);
+				targets.add(new Target(surface, entry, want));
+			}
+		}
+		for (Iterator<Target> iterator = targets.iterator(); iterator.hasNext(); ) {
+			Target target = iterator.next();
+			if (!isValid(target.surface)) {
+				remove(target.surface);
+				iterator.remove();
 			}
 		}
 
-		int applied = 0;
-		for (int i = 0; i < targets.size(); i++) {
-			SurfaceControl surface = targets.get(i);
-			boolean desired = desiredValues.get(i);
-			if (!isValid(surface)) {
-				remove(surface);
-				continue;
-			}
-			if (applySkip(surface, desired)) {
-				markApplied(surface, desired);
-				applied++;
-			} else {
-				remove(surface);
-			}
-		}
-		if (applied > 0) {
-			xposed.log(Log.INFO, TAG, "applied SKIP_SCREENSHOT to " + applied
-					+ " window(s), foreground=" + packageName);
-		}
-	}
-
-	private boolean applySkip(SurfaceControl surfaceControl, boolean skip) {
-		SurfaceControl.Transaction transaction = null;
-		try {
-			transaction = new SurfaceControl.Transaction();
-			setSkipScreenshot.invoke(transaction, surfaceControl, skip);
-			transaction.apply();
-			return true;
-		} catch (Throwable t) {
-			logOnce(Log.WARN, "failed to apply SKIP_SCREENSHOT=" + skip, t);
-			return false;
-		} finally {
-			if (transaction != null) {
+		// One transaction for every window in this pass; the batch is committed exactly once.
+		boolean appliedAll = true;
+		List<Target> applied = new ArrayList<>(targets.size());
+		if (!targets.isEmpty()) {
+			SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
+			try {
+				for (Target target : targets) {
+					try {
+						setSkipScreenshot.invoke(transaction, target.surface, target.desired);
+						applied.add(target);
+					} catch (Throwable t) {
+						logOnce(Log.WARN, "failed to queue SKIP_SCREENSHOT=" + target.desired, t);
+						remove(target.surface);
+					}
+				}
+				if (!applied.isEmpty()) {
+					transaction.apply();
+				}
+			} catch (Throwable t) {
+				appliedAll = false;
+				logOnce(Log.WARN, "failed to apply SKIP_SCREENSHOT batch", t);
+			} finally {
 				try {
 					transaction.close();
 				} catch (Throwable ignored) {
 					// Nothing useful to do here.
 				}
+			}
+
+			if (appliedAll) {
+				synchronized (registry) {
+					for (Target target : applied) {
+						if (registry.get(target.surface) == target.entry) {
+							target.entry.appliedSkip = target.desired;
+						}
+					}
+				}
+			}
+		}
+
+		// Only a fully successful pass updates the "already applied" state; failures retry.
+		if (appliedAll) {
+			System.arraycopy(desired, 0, lastDesired, 0, desired.length);
+			lastPackage = packageName;
+			hasLastPolicy = true;
+			lastAppliedGeneration = generation;
+			revertPending = false;
+			if (!applied.isEmpty()) {
+				xposed.log(Log.DEBUG, TAG, "applied SKIP_SCREENSHOT to " + applied.size()
+						+ " window(s), foreground=" + packageName);
 			}
 		}
 	}
@@ -198,15 +301,6 @@ public final class SystemWindowController {
 			return surfaceControl.isValid();
 		} catch (Throwable t) {
 			return false;
-		}
-	}
-
-	private void markApplied(SurfaceControl surfaceControl, boolean desired) {
-		synchronized (registry) {
-			Entry entry = registry.get(surfaceControl);
-			if (entry != null) {
-				entry.appliedSkip = desired;
-			}
 		}
 	}
 
@@ -295,6 +389,18 @@ public final class SystemWindowController {
 
 		Entry(Feature feature) {
 			this.feature = feature;
+		}
+	}
+
+	private static final class Target {
+		final SurfaceControl surface;
+		final Entry entry;
+		final boolean desired;
+
+		Target(SurfaceControl surface, Entry entry, boolean desired) {
+			this.surface = surface;
+			this.entry = entry;
+			this.desired = desired;
 		}
 	}
 

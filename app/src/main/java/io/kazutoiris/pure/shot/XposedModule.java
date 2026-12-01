@@ -11,7 +11,6 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
-import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.libxposed.api.XposedInterface.HookHandle;
@@ -236,13 +235,15 @@ public class XposedModule extends io.github.libxposed.api.XposedModule {
 		log(Log.INFO, TAG, "initializing system_server hooks, generation=" + generationId()
 				+ ", SDK=" + Build.VERSION.SDK_INT + ", module=" + moduleStamp());
 		try {
-			policyStore = new PolicyStore(this, this::requestWindowApply);
+			policyStore = new PolicyStore(this, this::onPolicyChanged);
 			foregroundTracker = new ForegroundAppTracker(this, this::requestWindowApply);
 			windowController = new SystemWindowController(
 					this, classLoader, policyStore, foregroundTracker);
 
 			policyStore.start();
 			foregroundTracker.start(classLoader);
+			// Apply the master switch once so a disabled module stays idle from the first pass.
+			onPolicyChanged();
 
 			if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.BAKLAVA) {
 				boolean hooked = hookSurfaceControlConstructor(classLoader);
@@ -268,6 +269,28 @@ public class XposedModule extends io.github.libxposed.api.XposedModule {
 		}
 	}
 
+	/**
+	 * Fans a policy change out to the two components that gate their work on the master switch.
+	 * {@link PolicyStore} invokes this on whatever thread delivered the preference callback, so it
+	 * only reads volatile fields and delegates; each component hops to the main looper itself.
+	 */
+	private void onPolicyChanged() {
+		PolicyStore store = policyStore;
+		boolean enabled = store == null || store.isModuleEnabled();
+		ForegroundAppTracker tracker = foregroundTracker;
+		if (tracker != null) {
+			tracker.setModuleEnabled(enabled);
+		}
+		SystemWindowController controller = windowController;
+		if (controller != null) {
+			controller.setModuleEnabled(enabled);
+		}
+		if (enabled) {
+			// Disabling is handled by the controller's own revert pass; enabling needs a full apply.
+			requestWindowApply();
+		}
+	}
+
 	private boolean hookSurfaceControlConstructor(ClassLoader classLoader) {
 		Class<?> surfaceControlClass = Reflect.findClass("android.view.SurfaceControl", classLoader);
 		if (surfaceControlClass == null) {
@@ -280,20 +303,24 @@ public class XposedModule extends io.github.libxposed.api.XposedModule {
 			hook(constructor)
 					.setExceptionMode(ExceptionMode.PROTECTIVE)
 					.intercept(chain -> {
+						// Read the callsite before proceeding; only WindowSurfaceController-created
+						// surfaces are ours, everything else skips all further work (no toArray()).
+						List<Object> args = chain.getArgs();
+						boolean windowSurface = args.size() > 9
+								&& "WindowSurfaceController".equals(args.get(9));
 						Object result = chain.proceed();
+						if (!windowSurface) {
+							return result;
+						}
 						try {
-							Object[] args = chain.getArgs().toArray();
-							String callsite = args[9] instanceof String ? (String) args[9] : null;
-							if (Objects.equals(callsite, "WindowSurfaceController")) {
-								SparseIntArray metadata = args[7] instanceof SparseIntArray
-										? (SparseIntArray) args[7] : null;
-								int windowType = metadata != null ? metadata.get(2, -1) : -1;
-								Object thisObject = chain.getThisObject();
-								if (thisObject instanceof SurfaceControl) {
-									SystemWindowController controller = windowController;
-									if (controller != null) {
-										controller.register((SurfaceControl) thisObject, windowType);
-									}
+							SparseIntArray metadata = args.get(7) instanceof SparseIntArray
+									? (SparseIntArray) args.get(7) : null;
+							int windowType = metadata != null ? metadata.get(2, -1) : -1;
+							Object thisObject = chain.getThisObject();
+							if (thisObject instanceof SurfaceControl) {
+								SystemWindowController controller = windowController;
+								if (controller != null) {
+									controller.register((SurfaceControl) thisObject, windowType);
 								}
 							}
 						} catch (Throwable t) {
